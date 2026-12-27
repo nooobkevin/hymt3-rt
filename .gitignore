@@ -1,0 +1,10 @@
+hymt3-rt
+hymt3-rt.new
+*.o
+*.bin
+*.gguf
+cache/
+build/
+__pycache__/
+*.pyc
+.DS_Store

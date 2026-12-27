@@ -1,0 +1,17 @@
+[Unit]
+Description=hymt3-rt — Dedicated gfx1150 HIP Inference Engine for Hy-MT3-1.8B
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/hymt3-rt/hymt3-rt \
+  --model %h/models/Hy-MT3-1.8B-Q4_K_M.gguf \
+  --cache %h/hymt3-rt/cache/hymt3-q4km-tile16.bin \
+  --host 127.0.0.1 \
+  --port 8082 \
+  --max-batch 16
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

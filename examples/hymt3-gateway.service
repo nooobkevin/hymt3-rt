@@ -1,0 +1,21 @@
+[Unit]
+Description=hymt3-rt Optional Admission & Dynamic Output-Cap Gateway
+After=network-online.target hymt3-rt.service
+Wants=hymt3-rt.service
+
+[Service]
+Type=simple
+UMask=0077
+Environment=HYGW_LISTEN=127.0.0.1:18082
+Environment=HYGW_BACKEND=http://127.0.0.1:8082
+Environment=HYGW_MAX_INFLIGHT=24
+Environment=HYGW_PER_GROUP=24
+Environment=HYGW_QUEUE_MAX=256
+Environment=HYGW_MAX_WAIT_MS=120000
+Environment=HYGW_TIMEOUT_S=600
+ExecStart=/usr/bin/python3 %h/hymt3-rt/gateway/gateway.py
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
