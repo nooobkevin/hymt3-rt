@@ -11,19 +11,25 @@ Adds translation-burst hygiene on top of hymt3-rt using only Python's stdlib:
   3. Dynamic output cap: browser translation clients often omit max_tokens;
      this estimates output length from user characters and clamps into
      [128, 512] to stop runaway generations from occupying slots.
-  4. Streaming passthrough (SSE forwarded chunk-by-chunk, never buffered
+  4. Placeholder HTML tag repair (HYGW_TAG_REPAIR=1): repairs common 1.8B
+     inline tag glitches on non-streaming responses (e.g. swallowed quotes
+     like `<span id=6">`, stray trailing `</span>`, missing `>`, or a
+     dropped leading `<span>`) strictly when the input contains inline
+     translation tags.
+  5. Streaming passthrough (SSE forwarded chunk-by-chunk, never buffered
      whole), usage/timings preserved verbatim from the backend.
 
 Env:
   HYGW_LISTEN=127.0.0.1:18082  HYGW_BACKEND=http://127.0.0.1:8082
   HYGW_MAX_INFLIGHT=24  HYGW_QUEUE_MAX=256  HYGW_PER_GROUP=24
-  HYGW_MAX_WAIT_MS=120000  HYGW_TIMEOUT_S=600
+  HYGW_MAX_WAIT_MS=120000  HYGW_TIMEOUT_S=600  HYGW_TAG_REPAIR=1
 """
 import collections
 import hashlib
 import http.client
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -39,6 +45,7 @@ MAX_WAIT_MS = int(os.environ.get("HYGW_MAX_WAIT_MS", "120000"))
 TIMEOUT_S = float(os.environ.get("HYGW_TIMEOUT_S", "600"))
 HOLD_MS = int(os.environ.get("HYGW_HOLD_MS", "0"))
 BATCH_TARGET = int(os.environ.get("HYGW_BATCH_TARGET", "0"))
+TAG_REPAIR = os.environ.get("HYGW_TAG_REPAIR", "1") != "0"
 GEN_PATHS = {"/v1/chat/completions", "/chat/completions",
              "/v1/completions", "/completions", "/completion"}
 HOP = {"connection", "keep-alive", "proxy-authenticate",
@@ -52,7 +59,35 @@ _inflight = 0
 _queue = []  # [group_key, seq, enqueue_time]
 _seq = 0
 _group_inflight = collections.Counter()
-_stats = {"admitted": 0, "rejected": 0, "completed": 0, "errors": 0}
+_stats = {"admitted": 0, "rejected": 0, "completed": 0, "errors": 0,
+          "tag_repairs": 0}
+
+_OPEN_ID_RE = re.compile(r"<([a-zA-Z][a-zA-Z0-9]*)\s+id=(\d+)>")
+_BARE_INLINE_RE = re.compile(
+    r"<(/?)(span|a|code|strong|em|b|i|mark|cite|sup|sub|small|u|s|del|ins|kbd|var|abbr|font)>"
+)
+_ANY_TAG_RE = re.compile(r"</?[a-zA-Z0-9]*[^>\n]{0,60}>")
+_CLOSE_TAG_RE = re.compile(r"</([a-zA-Z][a-zA-Z0-9]*)>")
+_FUZZY_OPEN_ID_RE = re.compile(
+    r"<([a-zA-Z][a-zA-Z0-9]*)\s+id=([\"']?)(\d+)([\"']?)(\s*)>"
+)
+_SINGLE_SPAN_OPEN_RE = re.compile(r"^<span(?:\s+id=\d+)?>$")
+_LEAD_WS_RE = re.compile(r"^(\s*)")
+
+
+def _has_placeholder_tags(user_text):
+    return bool(
+        user_text
+        and (_OPEN_ID_RE.search(user_text) or _BARE_INLINE_RE.search(user_text))
+    )
+
+
+def _strip_prompt_header(user_text):
+    if "\n\n" in user_text:
+        head, rest = user_text.split("\n\n", 1)
+        if not _ANY_TAG_RE.search(head):
+            return rest
+    return user_text
 
 
 def group_key(req_json):
@@ -72,12 +107,23 @@ def group_key(req_json):
     return hashlib.sha256("\n".join(parts).encode()).hexdigest()[:16]
 
 
-def estimate_user_chars(req_json):
-    total = 0
+def extract_user_text(req_json):
+    parts = []
     for m in (req_json or {}).get("messages") or []:
-        if m.get("role") == "user" and isinstance(m.get("content"), str):
-            total += len(m["content"])
-    return total
+        if not isinstance(m, dict) or m.get("role") != "user":
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            parts.append(content)
+        elif isinstance(content, list):
+            for item in content:
+                if isinstance(item, dict) and isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+    return "\n".join(parts)
+
+
+def estimate_user_chars(req_json):
+    return len(extract_user_text(req_json))
 
 
 def apply_output_cap(req_json):
@@ -92,6 +138,176 @@ def apply_output_cap(req_json):
     req_json = dict(req_json)
     req_json["max_tokens"] = max(128, min(512, est))
     return req_json
+
+
+def repair_placeholder_tags(user_text, out_text):
+    if not user_text or not out_text:
+        return out_text
+    in_id_tags = _OPEN_ID_RE.findall(user_text)
+    in_bare_tags = _BARE_INLINE_RE.findall(user_text)
+    if not in_id_tags and not in_bare_tags:
+        return out_text
+
+    id_to_tag = {}
+    ambiguous_ids = set()
+    tag_names = set()
+    for tname, tid in in_id_tags:
+        tag_names.add(tname)
+        if tid in id_to_tag and id_to_tag[tid] != tname:
+            ambiguous_ids.add(tid)
+        id_to_tag[tid] = tname
+    for tid in ambiguous_ids:
+        id_to_tag.pop(tid, None)
+    for _, tname in in_bare_tags:
+        tag_names.add(tname)
+
+    in_exact_tags_list = _ANY_TAG_RE.findall(user_text)
+    in_exact_tags = set(in_exact_tags_list)
+    in_close_counts = collections.Counter(_CLOSE_TAG_RE.findall(user_text))
+    tag_names.update(in_close_counts.keys())
+    in_open_counts = collections.Counter(
+        f"<{t} id={i}>" for t, i in in_id_tags
+    )
+
+    text = out_text
+    if in_open_counts:
+        cur_open = collections.Counter(
+            f"<{t} id={i}>" for t, i in _OPEN_ID_RE.findall(text)
+        )
+
+        def _fix_open_id(m):
+            full = m.group(0)
+            if full in in_exact_tags:
+                return full
+            tname, q1, tid, q2, sp = (
+                m.group(1), m.group(2), m.group(3), m.group(4), m.group(5)
+            )
+            target_tag = id_to_tag.get(tid, tname)
+            canon = f"<{target_tag} id={tid}>"
+            if canon not in in_open_counts:
+                return full
+            if target_tag != tname and cur_open[canon] >= in_open_counts[canon]:
+                return full
+            cur_open[canon] += 1
+            if not q1 and q2:
+                return canon + q2
+            return canon
+
+        text = _FUZZY_OPEN_ID_RE.sub(_fix_open_id, text)
+
+    if tag_names:
+        cur_close = collections.Counter(_CLOSE_TAG_RE.findall(text))
+        for tname in sorted(tag_names, key=len, reverse=True):
+            if cur_close[tname] < in_close_counts[tname]:
+                pat = re.compile(r"</" + re.escape(tname) + r"(?![a-zA-Z0-9>])")
+
+                def _fix_missing_gt(m, tn=tname):
+                    if cur_close[tn] < in_close_counts[tn]:
+                        cur_close[tn] += 1
+                        return f"</{tn}>"
+                    return m.group(0)
+
+                text = pat.sub(_fix_missing_gt, text)
+
+    if "</>" in text and "</>" not in user_text:
+        cur_close = collections.Counter(_CLOSE_TAG_RE.findall(text))
+        missing_close = [
+            t for t, c in in_close_counts.items() if cur_close[t] < c
+        ]
+        if len(missing_close) == 1:
+            tn = missing_close[0]
+            need = in_close_counts[tn] - cur_close[tn]
+            text = text.replace("</>", f"</{tn}>", need)
+
+    u_rstrip = user_text.rstrip()
+    for tname in sorted(tag_names):
+        want = in_close_counts[tname]
+        close_tok = f"</{tname}>"
+        cur = text.count(close_tok)
+        if cur <= want:
+            continue
+        excess = cur - want
+
+        if not u_rstrip.endswith(close_tok):
+            end_pat = re.compile(re.escape(close_tok) + r"(\s*)$")
+            while excess > 0:
+                m_end = end_pat.search(text)
+                if not m_end:
+                    break
+                text = text[:m_end.start()] + m_end.group(1)
+                excess -= 1
+
+        if excess > 0 and want == 0:
+            text = text.replace(close_tok, "")
+            excess = 0
+
+        if excess > 0:
+            esc = re.escape(close_tok)
+            run_pat = re.compile(esc + r"(?:\s*" + esc + r")*")
+            in_runs = [
+                m.group(0).count(close_tok)
+                for m in run_pat.finditer(user_text)
+            ]
+            max_in_run = max(in_runs) if in_runs else 0
+            if max_in_run >= 1:
+                def _trim_run(m):
+                    nonlocal excess
+                    s = m.group(0)
+                    run_n = s.count(close_tok)
+                    if excess > 0 and run_n > max_in_run:
+                        drop = min(excess, run_n - max_in_run)
+                        excess -= drop
+                        keep = run_n - drop
+                        pos = 0
+                        for _ in range(keep):
+                            pos = s.index(close_tok, pos) + len(close_tok)
+                        return s[:pos]
+                    return s
+
+                text = run_pat.sub(_trim_run, text)
+
+    if len(in_exact_tags_list) == 1:
+        sole_tag = in_exact_tags_list[0]
+        if (_SINGLE_SPAN_OPEN_RE.match(sole_tag)
+                and _strip_prompt_header(user_text).lstrip().startswith(sole_tag)
+                and not _ANY_TAG_RE.search(text)):
+            m_ws = _LEAD_WS_RE.match(text)
+            ws = m_ws.group(1) if m_ws else ""
+            text = ws + sole_tag + text[len(ws):]
+
+    return text
+
+
+def repair_response_payload(req_json, payload):
+    if not TAG_REPAIR or not isinstance(req_json, dict) or not payload:
+        return payload
+    user_text = extract_user_text(req_json)
+    if not _has_placeholder_tags(user_text):
+        return payload
+    try:
+        obj = json.loads(payload.decode("utf-8"))
+    except Exception:
+        return payload
+    if not isinstance(obj, dict):
+        return payload
+    choices = obj.get("choices")
+    if not isinstance(choices, list):
+        return payload
+    changed = False
+    for ch in choices:
+        if not isinstance(ch, dict):
+            continue
+        msg = ch.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+            fixed = repair_placeholder_tags(user_text, msg["content"])
+            if fixed != msg["content"]:
+                msg["content"] = fixed
+                changed = True
+    if not changed:
+        return payload
+    with _cv:
+        _stats["tag_repairs"] += 1
+    return json.dumps(obj, ensure_ascii=False).encode("utf-8")
 
 
 def acquire_slot(key, deadline):
@@ -258,6 +474,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             else:
                 payload = resp.read()
+                if is_gen and resp.status == 200:
+                    payload = repair_response_payload(req_json, payload)
                 self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
                 if payload:
